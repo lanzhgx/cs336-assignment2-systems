@@ -53,9 +53,12 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--measure-steps", type=int, default=10, help="Timed steps")
     run.add_argument("--bf16", action="store_true", help="Use BF16 autocast for forward and loss")
     run.add_argument("--nvtx", action="store_true", help="Annotate CUDA benchmark phases for Nsight Systems")
+    run.add_argument("--memory-snapshot", metavar="PATH", help="Save a CUDA memory snapshot of the measured steps")
     args = parser.parse_args()
     if args.nvtx and args.device != "cuda":
         parser.error("--nvtx requires --device cuda")
+    if args.memory_snapshot is not None and args.device != "cuda":
+        parser.error("--memory-snapshot requires --device cuda")
     for name in ("d_model", "d_ff", "num_layers", "num_heads", "vocab_size",
                  "context_length", "batch_size", "measure_steps"):
         if getattr(args, name) <= 0:
@@ -88,6 +91,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             torch.mps.synchronize()
 
     span = torch.cuda.nvtx.range if args.nvtx else nullcontext
+    grad_context = torch.no_grad if args.mode == "forward" else nullcontext
 
     def run_step(x, y):
         optimizer.zero_grad(set_to_none=True)
@@ -95,7 +99,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             torch.autocast(device_type=args.device, dtype=torch.bfloat16)
             if args.bf16 else nullcontext()
         )
-        with autocast:
+        with grad_context(), autocast:
             with span("forward"):
                 y_pred = model(x)
             if args.mode == "forward":
@@ -111,20 +115,28 @@ def run_benchmark(args: argparse.Namespace) -> None:
     for _ in range(args.warmup_steps):
         x, y = get_batch(dataset, args.batch_size, args.context_length, args.device)
         run_step(x, y)
-        
+
     synchronize()
     metrics = []
     attention = (patch("cs336_basics.model.scaled_dot_product_attention", annotated_attention)
                  if args.nvtx else nullcontext())
-    with attention, span("measure"):
-        for _ in range(args.measure_steps):
-            x, y = get_batch(dataset, args.batch_size, args.context_length, args.device)
-            synchronize()
-            with span("step"):
-                start = default_timer()
-                run_step(x, y)
+    if args.memory_snapshot is not None:
+        torch.cuda.memory._record_memory_history(max_entries=1_000_000)
+    try:
+        with attention, span("measure"):
+            for _ in range(args.measure_steps):
+                x, y = get_batch(dataset, args.batch_size, args.context_length, args.device)
                 synchronize()
-                metrics.append((default_timer() - start) * 1000)
+                with span("step"):
+                    start = default_timer()
+                    run_step(x, y)
+                    synchronize()
+                    metrics.append((default_timer() - start) * 1000)
+        if args.memory_snapshot is not None:
+            torch.cuda.memory._dump_snapshot(args.memory_snapshot)
+    finally:
+        if args.memory_snapshot is not None:
+            torch.cuda.memory._record_memory_history(enabled=None)
 
     print(f"{args.mode}: mean {np.mean(metrics):.3f} ms, std {np.std(metrics):.3f} ms")
 

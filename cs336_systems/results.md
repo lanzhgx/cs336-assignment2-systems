@@ -135,3 +135,63 @@ Forward and backward elapsed times are GPU spans, from the first kernel start th
 | xl | 1024 | 585.09 → 117.76 | 1150.22 → 231.91 | 1811.45 → 425.65 | 4.26× |
 
 BF16 reduced forward and backward kernel time in all six configurations. At each context length, XL gained more than large in both phases and in full-step kernel time. Forward kernel speedup decreased as context length grew for both models. Profiled wall time improved in five of six runs. For large at 256 tokens, the BF16 trace spent more time between kernels, and the synchronized step took 240.89 ms versus 213.57 ms in FP32. The single profiled sample per configuration cannot establish steady-state throughput.
+
+## Memory profiling
+
+Eight XL configurations on a single B200, with batch size 4, vocabulary size 10,000, five warm-up steps, and one recorded step per successful run. Forward mode uses `torch.no_grad()`. Train includes model forward, cross-entropy, backward, and AdamW. The peaks below come from replaying the PyTorch allocator's active allocation history, including blocks already live when recording begins.
+
+### (a) Active Memory Timeline
+
+![PyTorch Active Memory Timeline for FP32 XL inference at 128 tokens](artifacts/memory-snapshots/xl-128-fp32-forward.png)
+
+![PyTorch Active Memory Timeline for FP32 XL training at 128 tokens](artifacts/memory-snapshots/xl-128-fp32-train.png)
+
+Inference stays near the model's 12.70 GiB baseline because each layer's temporaries can be freed as the forward pass progresses. Training first drops as `zero_grad` releases warm-up gradients, then climbs as forward retains activations. During backward the old bands fade as gradients replace saved activations, and the highest point in this 128-token run occurs when AdamW allocates a temporary near the start of the update.
+
+### (b) FP32 peak active memory
+
+| Context length | Forward peak (GiB) | Full training peak (GiB) |
+|---:|---:|---:|
+| 128 | [12.78](artifacts/memory-snapshots/xl-128-fp32-forward.pickle) | [51.29](artifacts/memory-snapshots/xl-128-fp32-train.pickle) |
+| 2048 | [21.17](artifacts/memory-snapshots/xl-2048-fp32-forward.pickle) | [OOM during warm-up](artifacts/logs/memory-profiling/xl-2048-fp32-train.log) |
+
+At 2048 tokens, PyTorch reported 176.07 GiB allocated when a 2.00 GiB attention-softmax allocation failed on the 178.36 GiB B200. That figure is the allocation at failure. The run ended before a complete-step peak could be measured.
+
+### (c) BF16 peak active memory
+
+| Context length | Forward peak (GiB) | Full training peak (GiB) |
+|---:|---:|---:|
+| 128 | [19.02](artifacts/memory-snapshots/xl-128-bf16-forward.pickle) | [51.28](artifacts/memory-snapshots/xl-128-bf16-train.pickle) |
+| 2048 | [25.23](artifacts/memory-snapshots/xl-2048-bf16-forward.pickle) | [OOM during warm-up](artifacts/logs/memory-profiling/xl-2048-bf16-train.log) |
+
+BF16 raised the inference peak at both lengths. At 128 tokens, about 6.30 GiB of allocations from dtype conversion were live at the peak, consistent with autocast caching BF16 weight copies alongside the FP32 parameters. At batch size 4, training peaked at essentially the same size at 128 tokens, where FP32 weights, gradients, and AdamW state dominate, and both precisions ran out of memory at 2048 tokens. The BF16 run had 175.68 GiB allocated when the same 2.00 GiB softmax `exp` allocation failed. CUDA autocast runs `exp` in FP32, so that attention-sized allocation remains 2.00 GiB.
+
+### (d) One FP32 residual-stream activation
+
+The activation shape is `[batch, sequence, d_model] = [4, S, 2560]`. At four bytes per FP32 element, that is `4 × S × 2560 × 4 / 2²⁰` MiB, or **5 MiB** at 128 tokens and **80 MiB** at 2048 tokens.
+
+### (e) Largest forward allocations
+
+At 2048 tokens the largest FP32 forward allocations are **2,048 MiB** each. One comes from the QKᵀ attention-score matmul in `scaled_dot_product_attention`. The score tensor has shape `[4, 32, 2048, 2048]`. At 128 tokens the largest allocations already present in the timeline are **100 MiB** each, matching XL's feed-forward weight matrices, and the largest new allocation during the forward pass is **20 MiB** from a SwiGLU linear projection.
+
+### (f) Saved activations and gradients in one TransformerBlock
+
+![Nsight Systems overview showing the PyTorch and NVTX rows for the XL training step](artifacts/memory-snapshots/xl-128-nsight-training.png)
+
+![Nsight Systems focus on repeated PyTorch module ranges around block 16](artifacts/memory-snapshots/xl-128-nsight-blocks.png)
+
+![PyTorch active allocation changes aligned to Nsight's forward and backward ranges for block 16](artifacts/memory-snapshots/xl-128-block-memory.png)
+
+In the [128-token FP32 Nsight capture](artifacts/nsys-rep/xl-128-fp32-train-memory.nsys-rep), block 16's forward module range is 88.559–91.351 ms. I aligned the [same run's allocator events](artifacts/memory-snapshots/xl-128-fp32-train.pickle) to the Nsight clock using the capture's UTC start timestamp. I counted allocations created inside the module range that were still live when backward started, and grouped them by their innermost PyTorch operator range. This gives **166.21 MiB** retained. The same values held in four other sampled middle blocks.
+
+| Operation | Retained (MiB) | Share of block's retained allocations |
+|---|---:|---:|
+| `aten::mul` | 60.00 | 36.10% |
+| `aten::bmm` | 40.00 | 24.07% |
+| `aten::sigmoid` | 20.00 | 12.03% |
+| `aten::add` | 10.00 | 6.02% |
+| `aten::cat` | 10.00 | 6.02% |
+
+`aten::empty` also contributes 10.00 MiB (6.02%). The five displayed operations account for **84.23%**.
+
+I matched each block's final residual addition to its `AddBackward0` event by PyTorch's sequence number. Between block 16's backward boundary and block 15's (235.444–241.233 ms), **166.21 MiB** of saved tensors were freed and live memory increased by **233.81 MiB**. Adding those amounts gives **400.02 MiB** of gradients, which matches the allocations still live after the step. The model predicts the same value from four (2560 × 2560) attention matrices, three (2560 × 10240) feed-forward matrices, and two 2560-element RMSNorm vectors, each with an FP32 gradient.
