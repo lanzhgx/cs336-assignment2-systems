@@ -195,3 +195,17 @@ In the [128-token FP32 Nsight capture](artifacts/nsys-rep/xl-128-fp32-train-memo
 `aten::empty` also contributes 10.00 MiB (6.02%). The five displayed operations account for **84.23%**.
 
 I matched each block's final residual addition to its `AddBackward0` event by PyTorch's sequence number. Between block 16's backward boundary and block 15's (235.444–241.233 ms), **166.21 MiB** of saved tensors were freed and live memory increased by **233.81 MiB**. Adding those amounts gives **400.02 MiB** of gradients, which matches the allocations still live after the step. The model predicts the same value from four (2560 × 2560) attention matrices, three (2560 × 10240) feed-forward matrices, and two 2560-element RMSNorm vectors, each with an FP32 gradient.
+
+## Gradient checkpointing (b)
+
+XL from Table 1 (32 blocks and 32 heads), batch size 4, context length 2048, FP32, and one B200. Each Transformer block was compiled in all three configurations. Checkpoints covered consecutive blocks without nesting and used `use_reentrant=False`. For runs that completed warm-up, I reset PyTorch's CUDA peak counter after five warm-up steps, then recorded peak allocated memory and synchronized wall time for one full training step.
+
+| Blocks per checkpoint | Checkpoints | Peak CUDA allocated (GiB) | Profiled train step (s) | Log |
+|---|---:|---:|---:|---|
+| 1 | 32 | 59.99 | 4.478 | [Modal output](artifacts/logs/checkpointing/xl-2048-fp32-checkpoint-1-peak.log) |
+| 2 | 16 | 65.16 | 4.479 | [Modal output](artifacts/logs/checkpointing/xl-2048-fp32-checkpoint-2-peak.log) |
+| None | 0 | OOM during warm-up | — | [Modal output](artifacts/logs/checkpointing/xl-2048-fp32-checkpoint-0-peak.log) |
+
+**One block per checkpoint had the lowest measured peak**, using 5.18 GiB less memory than two blocks per checkpoint. Two-block groups need fewer checkpoint inputs but materialize two blocks' saved tensors during recomputation. One block is the smallest possible group, so I used no checkpointing as the baseline. That run reached 176.80 GiB of PyTorch allocations during warm-up and failed on a 2.00 GiB allocation of an attention-sized tensor, so its full-training peak is unavailable.
+
+An initial attempt to use memory-history snapshots hit a [PyTorch 2.11 error](https://github.com/pytorch/pytorch/issues/179536) during compiled checkpoint recomputation. The runs in the table use the allocator counter (`--peak-memory`) with memory-history recording disabled.

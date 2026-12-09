@@ -52,13 +52,18 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--warmup-steps", type=int, default=5, help="Untimed steps")
     run.add_argument("--measure-steps", type=int, default=10, help="Timed steps")
     run.add_argument("--bf16", action="store_true", help="Use BF16 autocast for forward and loss")
+    run.add_argument("--checkpoint-blocks", type=int, default=0, help="Consecutive blocks per checkpoint (0 disables checkpointing)")
+    run.add_argument("--compile-blocks", action="store_true", help="Compile each Transformer block")
     run.add_argument("--nvtx", action="store_true", help="Annotate CUDA benchmark phases for Nsight Systems")
     run.add_argument("--memory-snapshot", metavar="PATH", help="Save a CUDA memory snapshot of the measured steps")
+    run.add_argument("--peak-memory", action="store_true", help="Print peak CUDA memory allocated during measurement")
     args = parser.parse_args()
     if args.nvtx and args.device != "cuda":
         parser.error("--nvtx requires --device cuda")
     if args.memory_snapshot is not None and args.device != "cuda":
         parser.error("--memory-snapshot requires --device cuda")
+    if args.peak_memory and args.device != "cuda":
+        parser.error("--peak-memory requires --device cuda")
     for name in ("d_model", "d_ff", "num_layers", "num_heads", "vocab_size",
                  "context_length", "batch_size", "measure_steps"):
         if getattr(args, name) <= 0:
@@ -67,6 +72,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--d-model must be divisible by --num-heads")
     if args.warmup_steps < 0:
         parser.error("--warmup-steps must be nonnegative")
+    if args.checkpoint_blocks < 0:
+        parser.error("--checkpoint-blocks must be nonnegative")
+    if args.checkpoint_blocks and args.mode == "forward":
+        parser.error("--checkpoint-blocks requires a mode with backward")
     return args
 
 
@@ -82,6 +91,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
         num_heads=args.num_heads,
         d_ff=args.d_ff
     ).to(args.device)
+    if args.compile_blocks:
+        for block in model.layers:
+            block.compile(fullgraph=True)
     optimizer = AdamW(model.parameters())
 
     def synchronize():
@@ -101,7 +113,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
         )
         with grad_context(), autocast:
             with span("forward"):
-                y_pred = model(x)
+                y_pred = model(x, checkpoint_blocks=args.checkpoint_blocks)
             if args.mode == "forward":
                 return
             with span("loss"):
@@ -120,6 +132,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
     metrics = []
     attention = (patch("cs336_basics.model.scaled_dot_product_attention", annotated_attention)
                  if args.nvtx else nullcontext())
+    if args.peak_memory or args.memory_snapshot is not None:
+        torch.cuda.reset_peak_memory_stats()
     if args.memory_snapshot is not None:
         torch.cuda.memory._record_memory_history(max_entries=1_000_000)
     try:
@@ -138,6 +152,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
         if args.memory_snapshot is not None:
             torch.cuda.memory._record_memory_history(enabled=None)
 
+    if args.peak_memory or args.memory_snapshot is not None:
+        print(f"Peak CUDA allocated: {torch.cuda.max_memory_allocated() / 2**30:.4f} GiB")
     print(f"{args.mode}: mean {np.mean(metrics):.3f} ms, std {np.std(metrics):.3f} ms")
 
 

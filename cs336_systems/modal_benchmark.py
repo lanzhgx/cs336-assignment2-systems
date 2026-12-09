@@ -22,6 +22,7 @@ image = (
     .add_local_file(ROOT / "uv.lock", f"{REMOTE}/uv.lock", copy=True)
     .add_local_file(ROOT / "cs336-basics/pyproject.toml", f"{REMOTE}/cs336-basics/pyproject.toml", copy=True)
     .run_commands("uv sync --frozen --no-install-local", "nsys --version")
+    .apt_install("build-essential")
     .add_local_dir(ROOT / "cs336_systems", f"{REMOTE}/cs336_systems", ignore=["**/__pycache__/**"])
     .add_local_dir(ROOT / "cs336-basics/cs336_basics", f"{REMOTE}/cs336_basics", ignore=["**/__pycache__/**"])
 )

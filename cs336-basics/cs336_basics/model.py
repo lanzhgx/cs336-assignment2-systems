@@ -12,6 +12,7 @@ import torch.nn as nn
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from cs336_basics.nn_utils import softmax
 
@@ -229,10 +230,13 @@ class BasicsTransformerLM(nn.Module):
         n_params = sum(p.numel() for p in self.parameters())
         return n_params
 
-    def forward(self, x: Int[Tensor, " ... sequence_length"]) -> Float[Tensor, " ... sequence_length vocab_size"]:
+    def forward(
+        self, x: Int[Tensor, " ... sequence_length"], *, checkpoint_blocks: int = 0
+    ) -> Float[Tensor, " ... sequence_length vocab_size"]:
         """
         Args:
             x: Input IDs for language modeling.
+            checkpoint_blocks: Number of consecutive blocks per activation checkpoint.
 
         Returns: A FloatTensor of shape
             (batch size, sequence_length, vocab_size) with the predicted unnormalized next-word
@@ -248,9 +252,19 @@ class BasicsTransformerLM(nn.Module):
         # x = self.positional_encoder(embedded_tokens, positions)
         x = embedded_tokens
 
-        for layer in self.layers:
-            # (batch size, sequence_length, d_model)
-            x = layer(x)
+        if checkpoint_blocks:
+            for start in range(0, len(self.layers), checkpoint_blocks):
+                layers = self.layers[start : start + checkpoint_blocks]
+
+                def run_group(hidden, layers=layers):
+                    for layer in layers:
+                        hidden = layer(hidden)
+                    return hidden
+
+                x = checkpoint(run_group, x, use_reentrant=False)
+        else:
+            for layer in self.layers:
+                x = layer(x)
         # (batch size, sequence_length, d_model)
         x = self.ln_final(x)
         # (batch size, sequence_length, vocab_size)
