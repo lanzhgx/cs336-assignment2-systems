@@ -379,3 +379,43 @@ modal run -m cs336_systems.submit_modal --module cs336_systems.flash_attention_b
 
 - All 80 batch-size-1 configurations completed for all three implementations. FlashAttention with compiled backward reduced end-to-end time in every configuration compared with dense PyTorch.
 - The optional Triton kernel reduced standalone backward time relative to compiled backward in all 40 BF16 cases and 26 of 40 FP32 cases. At 65,536 tokens and head dimension 128 in BF16, end-to-end time fell from 130.36 ms with dense PyTorch to 62.28 ms with compiled backward and 11.79 ms with Triton backward. At the same shape in FP32, compiled backward was faster end to end (138.90 ms versus 147.33 ms with Triton backward).
+
+## Single-node all-reduce on CPU
+
+Local Apple M1 Pro with 16 GiB RAM, PyTorch 2.11.0, and Gloo. Each rank held one FP32 tensor of the listed size in decimal units. Each configuration used 5 warm-up calls and 30 timed calls. The reported latency is the elapsed wall time from the first rank entering the measured loop to the last rank finishing it, divided by 30.
+
+| Tensor size per rank | 2 processes (ms) | 4 processes (ms) | 6 processes (ms) |
+|---|---:|---:|---:|
+| 1 MB | 0.734 | 1.667 | 3.445 |
+| 10 MB | 3.486 | 7.598 | 13.251 |
+| 100 MB | 35.483 | 73.161 | 124.804 |
+| 1 GB | 349.860 | 870.550 | 2424.954 |
+
+Each tensor size took longer as the process count increased. From 100 MB to 1 GB, latency grew about 9.9× with two processes and 19.4× with six. At 1 GB, six ranks hold 6 GB of input tensors on the same machine, so memory pressure may contribute to the larger increase.
+
+Raw results for [2 processes](artifacts/logs/distributed/cpu-2.csv), [4 processes](artifacts/logs/distributed/cpu-4.csv), and [6 processes](artifacts/logs/distributed/cpu-6.csv).
+
+## Single-node all-reduce on GPU
+
+The Modal run used six B200 GPUs in one container and ran the 2-, 4-, and 6-rank sweeps sequentially on that machine. Each rank used one GPU and NCCL with PyTorch 2.11.0 and CUDA 13.0. The sweep used the same FP32 tensor sizes as the CPU run (1 MB, 10 MB, 100 MB, and 1 GB per rank), with 5 warm-up calls and 30 measured calls per configuration.
+
+Each rank synchronizes its own GPU after warm-up and after each timed `all_reduce`. The timer spans the entire measured loop. The reported latency is the wall time from the first rank starting the loop to the last rank finishing it, divided by 30. The benchmark collects timestamps after the timed loop.
+
+```bash
+mkdir -p cs336_systems/artifacts/logs/distributed
+modal run -m cs336_systems.submit_modal --gpu B200:6 \
+  --module cs336_systems.all_reduce_benchmark --device cuda \
+  --world-size 2 4 6 --sizes-mb 1 10 100 1000 \
+  > cs336_systems/artifacts/logs/distributed/gpu-b200.log 2>&1
+```
+
+| Tensor size per rank | 2 GPUs (ms) | 4 GPUs (ms) | 6 GPUs (ms) |
+|---|---:|---:|---:|
+| 1 MB | 0.034 | 0.048 | 0.047 |
+| 10 MB | 0.064 | 0.078 | 0.109 |
+| 100 MB | 0.247 | 0.292 | 0.310 |
+| 1 GB | 1.812 | 2.380 | 2.608 |
+
+Latency increased with tensor size at every GPU count. At 1 MB, four and six GPUs had nearly identical timings. At 1 GB, latency rose by 44% from two to six GPUs, compared with about 6.9× from two to six processes in the local CPU run.
+
+[Raw Modal log](artifacts/logs/distributed/gpu-b200.log) · [Modal run](https://modal.com/apps/lanzhgx/main/ap-JcvLH6hzpBnmdnUekd5u6x)

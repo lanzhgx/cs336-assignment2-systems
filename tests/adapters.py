@@ -36,24 +36,10 @@ def get_flashattention_autograd_function_triton() -> type:
 
 
 def get_ddp(module: torch.nn.Module) -> torch.nn.Module:
-    """
-    Returns a torch.nn.Module container that handles
-    parameter broadcasting and gradient synchronization for
-    distributed data parallel training.
+    """Wrap the model for the naïve DDP exercise in Section 5.2."""
+    from cs336_systems.naive_ddp import NaiveDDP
 
-    This container should overlaps communication with backprop computation
-    by asynchronously communicating gradients as they are ready
-    in the backward pass. The gradient for each parameter tensor
-    is individually communicated.
-
-    Args:
-        module: torch.nn.Module
-            Underlying model to wrap with DDP.
-    Returns:
-        Instance of a DDP class.
-    """
-    # For example: return DDP(module)
-    raise NotImplementedError
+    return NaiveDDP(module)
 
 
 def ddp_on_after_backward(ddp_model: torch.nn.Module, optimizer: torch.optim.Optimizer):
@@ -67,8 +53,7 @@ def ddp_on_after_backward(ddp_model: torch.nn.Module, optimizer: torch.optim.Opt
         optimizer: torch.optim.Optimizer
             Optimizer being used with the DDP-wrapped model.
     """
-    # For example: ddp_model.finish_gradient_synchronization()
-    raise NotImplementedError
+    ddp_model.finish_gradient_synchronization()
 
 
 def get_fsdp(module: torch.nn.Module, compute_dtype: torch.dtype | None = None) -> torch.nn.Module:

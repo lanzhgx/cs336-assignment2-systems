@@ -86,6 +86,7 @@ def main(*args):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--module", help="Run an importable Python module using python -m")
     target.add_argument("--script", type=Path, help="Upload and run a standalone local Python file")
+    parser.add_argument("--gpu", help="Override the default B200 allocation, for example B200:6")
     parser.add_argument("--trace-file", type=Path, help="Download an Nsight Systems report to this local path")
     parser.add_argument("--capture-nvtx", help="Limit Nsight capture to this NVTX range")
     parser.add_argument("--memory-snapshot", type=Path, help="Ask the script to save --memory-snapshot and download the pickle")
@@ -115,7 +116,8 @@ def main(*args):
         if path.exists() or not path.parent.is_dir():
             parser.error(f"Choose a new output filename in an existing directory: {path}")
 
-    artifacts = run_python.remote(
+    runner = run_python.with_options(gpu=options.gpu) if options.gpu else run_python
+    artifacts = runner.remote(
         python_args,
         script,
         options.trace_file is not None,
