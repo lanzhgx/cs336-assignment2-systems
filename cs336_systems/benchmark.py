@@ -54,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--bf16", action="store_true", help="Use BF16 autocast for forward and loss")
     run.add_argument("--checkpoint-blocks", type=int, default=0, help="Consecutive blocks per checkpoint (0 disables checkpointing)")
     run.add_argument("--compile-blocks", action="store_true", help="Compile each Transformer block")
+    run.add_argument("--compile-model", action="store_true", help="Compile the entire Transformer model")
     run.add_argument("--nvtx", action="store_true", help="Annotate CUDA benchmark phases for Nsight Systems")
     run.add_argument("--memory-snapshot", metavar="PATH", help="Save a CUDA memory snapshot of the measured steps")
     run.add_argument("--peak-memory", action="store_true", help="Print peak CUDA memory allocated during measurement")
@@ -76,6 +77,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--checkpoint-blocks must be nonnegative")
     if args.checkpoint_blocks and args.mode == "forward":
         parser.error("--checkpoint-blocks requires a mode with backward")
+    if args.compile_model and (args.compile_blocks or args.nvtx):
+        parser.error("--compile-model requires block compilation and NVTX instrumentation to be disabled")
     return args
 
 
@@ -94,6 +97,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
     if args.compile_blocks:
         for block in model.layers:
             block.compile(fullgraph=True)
+    if args.compile_model:
+        model.compile(fullgraph=True)
     optimizer = AdamW(model.parameters())
 
     def synchronize():

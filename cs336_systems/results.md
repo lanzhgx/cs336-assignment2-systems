@@ -209,3 +209,173 @@ XL from Table 1 (32 blocks and 32 heads), batch size 4, context length 2048, FP3
 **One block per checkpoint had the lowest measured peak**, using 5.18 GiB less memory than two blocks per checkpoint. Two-block groups need fewer checkpoint inputs but materialize two blocks' saved tensors during recomputation. One block is the smallest possible group, so I used no checkpointing as the baseline. That run reached 176.80 GiB of PyTorch allocations during warm-up and failed on a 2.00 GiB allocation of an attention-sized tensor, so its full-training peak is unavailable.
 
 An initial attempt to use memory-history snapshots hit a [PyTorch 2.11 error](https://github.com/pytorch/pytorch/issues/179536) during compiled checkpoint recomputation. The runs in the table use the allocator counter (`--peak-memory`) with memory-history recording disabled.
+
+## PyTorch Attention Benchmarking
+
+Timing change is (compiled time − eager time) ÷ eager time × 100. Negative values indicate faster execution. Memory is the peak allocated immediately before backward across measured iterations. All 20 configurations completed in both modes.
+
+| Head dimension | Sequence length | Forward eager → compiled (ms) | Forward change (%) | Backward eager → compiled (ms) | Backward change (%) | Pre-backward memory eager → compiled (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 256 | 0.104 → 0.239 | +129.8% | 0.229 → 0.337 | +47.2% | 20.90 → 20.91 |
+| 16 | 1024 | 0.160 → 0.250 | +56.2% | 0.344 → 0.357 | +3.8% | 82.84 → 82.88 |
+| 16 | 4096 | 1.762 → 0.881 | -50.0% | 3.850 → 1.624 | -57.8% | 1050.62 → 1050.75 |
+| 16 | 8192 | 7.229 → 2.941 | -59.3% | 15.072 → 5.824 | -61.4% | 4133.00 → 4133.25 |
+| 16 | 16384 | 27.239 → 10.870 | -60.1% | 57.799 → 21.895 | -62.1% | 16441.75 → 16442.25 |
+| 32 | 256 | 0.100 → 0.230 | +130.0% | 0.224 → 0.329 | +46.9% | 21.52 → 21.53 |
+| 32 | 1024 | 0.161 → 0.237 | +47.2% | 0.347 → 0.341 | -1.7% | 85.34 → 85.38 |
+| 32 | 4096 | 1.867 → 0.959 | -48.6% | 3.958 → 1.695 | -57.2% | 1060.62 → 1060.75 |
+| 32 | 8192 | 7.541 → 3.223 | -57.3% | 15.402 → 6.110 | -60.3% | 4153.00 → 4153.25 |
+| 32 | 16384 | 28.725 → 12.288 | -57.2% | 59.311 → 23.312 | -60.7% | 16481.75 → 16482.25 |
+| 64 | 256 | 0.103 → 0.232 | +125.2% | 0.218 → 0.333 | +52.8% | 22.77 → 22.78 |
+| 64 | 1024 | 0.179 → 0.241 | +34.6% | 0.373 → 0.344 | -7.8% | 90.34 → 90.38 |
+| 64 | 4096 | 2.160 → 1.277 | -40.9% | 4.506 → 2.289 | -49.2% | 1080.62 → 1080.75 |
+| 64 | 8192 | 8.746 → 4.429 | -49.4% | 17.548 → 8.293 | -52.7% | 4193.00 → 4193.25 |
+| 64 | 16384 | 33.794 → 16.452 | -51.3% | 69.247 → 32.521 | -53.0% | 16561.75 → 16562.25 |
+| 128 | 256 | 0.108 → 0.232 | +114.8% | 0.225 → 0.331 | +47.1% | 25.27 → 25.28 |
+| 128 | 1024 | 0.230 → 0.241 | +4.8% | 0.448 → 0.402 | -10.3% | 100.34 → 100.38 |
+| 128 | 4096 | 2.780 → 1.823 | -34.4% | 5.686 → 3.389 | -40.4% | 1120.62 → 1120.75 |
+| 128 | 8192 | 11.059 → 6.737 | -39.1% | 22.411 → 13.159 | -41.3% | 4273.00 → 4273.25 |
+| 128 | 16384 | 41.170 → 24.092 | -41.5% | 84.614 → 47.860 | -43.4% | 16721.75 → 16722.25 |
+
+### Dense attention memory accounting
+
+The original Modal sweep used batch size 8, no head dimension, and FP32. All 20 requested shapes completed. With the same eager benchmark and head dimension 16, extending the sequence-length sweep to the next two powers of two produced the following [Modal results](artifacts/logs/section4/attention-memory-extension.log).
+
+| Head dimension | Sequence length | Eager forward and backward |
+|---:|---:|---|
+| 16 | 32768 | OOM in backward |
+| 16 | 65536 | OOM in forward |
+
+The eager implementation saves both the exponentiated shifted scores and the normalized attention weights for backward. Each has shape `[8, S, S]` and uses `8 × S² × 4` bytes. At 32,768 tokens, each is 32 GiB, for 64 GiB retained in those two tensors alone. Q, K, V, the output, and its upstream gradient total 80 MiB for head dimension 16. The maximum indices and denominator saved per row add 3 MiB. Temporary score matrices and gradients add to the peak during the step, so the two retained matrices only give a lower bound on the memory needed to finish it.
+
+The 32,768-token probe measured **64.089 GiB** allocated before backward. Backward failed on another 32 GiB allocation with 128.11 GiB allocated and 31.97 GiB reserved but unused by PyTorch. At 65,536 tokens, one score-sized buffer is already 128 GiB. Forward failed when it requested another buffer of that size. Both measurements used the default allocator on a B200 with 178.36 GiB available. [Allocation probe](artifacts/logs/section4/attention-memory-probe.log)
+
+Doubling sequence length quadruples the size of the saved attention matrices. At head dimension 16, measured pre-backward memory rises from 4,133.00 MiB at 8,192 tokens to 16,441.75 MiB at 16,384 tokens. Tiled attention keeps only per-row log-sum-exp values along with Q, K, V, and the output. Backward can recover each tile of probabilities from its scores and the saved log-sum-exp. Tiling backward as well keeps these recomputed probabilities and their gradients from becoming full `S × S` allocations.
+
+In the original attention table, compilation increases forward latency at all four head dimensions through 1,024 tokens. At 4,096 tokens and up, every forward and backward case improves. Peak pre-backward memory remains close to eager because the compiled implementation still retains sequence-length-squared tensors.
+
+## Compiling the entire Transformer
+
+Small and Large from Table 1, FP32, batch size 4, context length 512, and vocabulary size 10,000 on one B200. Each configuration used a fresh Python process, five untimed warm-up steps, and ten CUDA-synchronized timed steps. `--compile-model` compiles the Transformer. The optimizer remains the same eager AdamW implementation in both runs. Negative percentages indicate lower latency. [Modal output](artifacts/logs/section4/transformer-compile.log)
+
+| Model | Mode | Eager mean ± std (ms) | Compiled mean ± std (ms) | Change |
+|---|---|---:|---:|---:|
+| Small | forward | 15.951 ± 0.053 | 12.318 ± 0.024 | -22.8% |
+| Small | forward-backward | 46.661 ± 0.102 | 36.937 ± 0.152 | -20.8% |
+| Small | train | 53.358 ± 1.958 | 41.661 ± 0.060 | -21.9% |
+| Large | forward | 104.424 ± 0.076 | 88.240 ± 0.120 | -15.5% |
+| Large | forward-backward | 308.415 ± 0.051 | 263.010 ± 0.195 | -14.7% |
+| Large | train | 337.158 ± 2.411 | 293.406 ± 1.643 | -13.0% |
+
+Whole-model compilation changed Small's forward, forward-backward, and train times by **-22.8%**, **-20.8%**, and **-21.9%**. For Large, the corresponding changes were **-15.5%**, **-14.7%**, and **-13.0%**. The training measurements include the eager optimizer update.
+
+## FlashAttention-2 implementations
+
+The tiled PyTorch forward and Triton forward save the output and row log-sum-exp with Q, K, and V. The Triton forward supports causal masking by setting masked scores to negative infinity. The required backward path reconstructs probabilities in compiled PyTorch from the scores and log-sum-exp and computes each row's `D = sum(O * dO)`. The optional Triton backward computes `D` in a preprocessing kernel. Each query tile owns its dQ, and each key/value tile owns its dK and dV. The two passes recompute probability tiles independently, so they can write gradients directly without atomic accumulation or full attention-matrix allocations.
+
+All six assignment attention tests passed on Modal. Both Triton backward implementations also matched a dense FP32 reference in additional FP32 and BF16 cases with causal and noncausal attention, including partial tiles. [Validation output](artifacts/logs/section4/flash-validation.log)
+
+## FlashAttention-2 benchmarking
+
+One Modal B200, PyTorch 2.11.0 with CUDA 13.0, batch size 1, and causal masking. Q, K, V, and the upstream gradient were generated before timing. Dense PyTorch uses the assignment's scaled dot-product attention with a precomputed mask. Both FlashAttention variants use the same Triton forward, with 64 × 64 tiles for BF16 and 32 × 32 for FP32. **Compiled backward** uses the assignment's PyTorch recomputation equations under `torch.compile`. **Triton backward** uses the optional tiled implementation. [Modal output](artifacts/logs/section4/flash-benchmark.log)
+
+Each cell reports **forward / backward / end-to-end**, in milliseconds. The values are separate medians from `triton.testing.do_bench` with 10 ms warm-up and a 30 ms timing target. Forward records the autograd state. Standalone backward reuses one forward graph, while end-to-end regenerates it on every iteration. OOM means that phase ran out of memory. An em dash means a prerequisite phase failed.
+
+```bash
+modal run -m cs336_systems.submit_modal --module cs336_systems.flash_attention_benchmark
+```
+
+### BF16
+
+| Sequence length | Head dimension | Dense PyTorch | Compiled backward | Triton backward |
+|---:|---:|---:|---:|---:|
+| 128 | 16 | 0.1289 / 0.3434 / 0.6305 | 0.0179 / 0.2797 / 0.4351 | 0.0184 / 0.1076 / 0.1702 |
+| 128 | 32 | 0.1296 / 0.3450 / 0.6525 | 0.0190 / 0.2752 / 0.4396 | 0.0193 / 0.1112 / 0.1739 |
+| 128 | 64 | 0.1342 / 0.3754 / 0.7006 | 0.0203 / 0.2732 / 0.4334 | 0.0195 / 0.1193 / 0.1869 |
+| 128 | 128 | 0.1343 / 0.3852 / 0.6780 | 0.0201 / 0.3219 / 0.4515 | 0.0192 / 0.1204 / 0.1798 |
+| 256 | 16 | 0.1435 / 0.3891 / 0.6700 | 0.0175 / 0.2990 / 0.4380 | 0.0190 / 0.1237 / 0.1965 |
+| 256 | 32 | 0.1356 / 0.3707 / 0.7143 | 0.0203 / 0.2859 / 0.4646 | 0.0196 / 0.1130 / 0.1883 |
+| 256 | 64 | 0.1409 / 0.3680 / 0.6877 | 0.0196 / 0.3096 / 0.4692 | 0.0190 / 0.1142 / 0.1746 |
+| 256 | 128 | 0.1412 / 0.3576 / 0.6428 | 0.0176 / 0.2930 / 0.4476 | 0.0202 / 0.1185 / 0.1833 |
+| 512 | 16 | 0.1473 / 0.3864 / 0.6928 | 0.0213 / 0.2957 / 0.4708 | 0.0205 / 0.1193 / 0.1921 |
+| 512 | 32 | 0.1567 / 0.4080 / 0.7195 | 0.0188 / 0.2992 / 0.4723 | 0.0216 / 0.1226 / 0.1791 |
+| 512 | 64 | 0.1437 / 0.3697 / 0.6923 | 0.0193 / 0.2825 / 0.4422 | 0.0204 / 0.1280 / 0.1880 |
+| 512 | 128 | 0.1470 / 0.3768 / 0.7041 | 0.0193 / 0.2853 / 0.4479 | 0.0209 / 0.1183 / 0.1836 |
+| 1024 | 16 | 0.1546 / 0.3649 / 0.7068 | 0.0200 / 0.2843 / 0.4506 | 0.0210 / 0.1163 / 0.1808 |
+| 1024 | 32 | 0.1454 / 0.3665 / 0.7317 | 0.0230 / 0.2987 / 0.4593 | 0.0226 / 0.1251 / 0.1824 |
+| 1024 | 64 | 0.1537 / 0.3956 / 0.7061 | 0.0215 / 0.2809 / 0.4404 | 0.0215 / 0.1111 / 0.1759 |
+| 1024 | 128 | 0.1570 / 0.3749 / 0.6929 | 0.0276 / 0.3100 / 0.4640 | 0.0276 / 0.1278 / 0.1903 |
+| 2048 | 16 | 0.1469 / 0.3677 / 0.6850 | 0.0297 / 0.3011 / 0.4463 | 0.0297 / 0.1192 / 0.1825 |
+| 2048 | 32 | 0.1410 / 0.3645 / 0.6831 | 0.0358 / 0.2790 / 0.4487 | 0.0358 / 0.1162 / 0.1796 |
+| 2048 | 64 | 0.1415 / 0.3588 / 0.6794 | 0.0318 / 0.2957 / 0.4510 | 0.0318 / 0.1167 / 0.1864 |
+| 2048 | 128 | 0.1446 / 0.3715 / 0.6731 | 0.0480 / 0.2892 / 0.4559 | 0.0480 / 0.1167 / 0.1874 |
+| 4096 | 16 | 0.1998 / 0.3820 / 0.6821 | 0.0501 / 0.2755 / 0.4308 | 0.0501 / 0.1188 / 0.1833 |
+| 4096 | 32 | 0.1997 / 0.3820 / 0.6947 | 0.0624 / 0.2726 / 0.4297 | 0.0624 / 0.1228 / 0.1946 |
+| 4096 | 64 | 0.1997 / 0.3800 / 0.6994 | 0.0563 / 0.3000 / 0.4583 | 0.0563 / 0.1342 / 0.1874 |
+| 4096 | 128 | 0.2018 / 0.3820 / 0.6938 | 0.0850 / 0.2950 / 0.4731 | 0.0850 / 0.1607 / 0.2407 |
+| 8192 | 16 | 0.8345 / 1.4552 / 2.2758 | 0.0931 / 0.4414 / 0.5294 | 0.0932 / 0.1956 / 0.2838 |
+| 8192 | 32 | 0.8305 / 1.4430 / 2.2580 | 0.1177 / 0.5375 / 0.6502 | 0.1177 / 0.2038 / 0.3174 |
+| 8192 | 64 | 0.8305 / 1.4429 / 2.2562 | 0.1054 / 0.7036 / 0.8079 | 0.1055 / 0.2550 / 0.3565 |
+| 8192 | 128 | 0.8366 / 1.4500 / 2.2702 | 0.1628 / 0.9666 / 1.1305 | 0.1628 / 0.3062 / 0.4649 |
+| 16384 | 16 | 3.0251 / 5.3853 / 8.3887 | 0.2089 / 1.6107 / 1.8135 | 0.2089 / 0.4249 / 0.6279 |
+| 16384 | 32 | 3.0239 / 5.3771 / 8.3764 | 0.2590 / 2.1084 / 2.3680 | 0.2590 / 0.4393 / 0.6903 |
+| 16384 | 64 | 3.0360 / 5.3852 / 8.4031 | 0.2468 / 2.6712 / 2.9169 | 0.2469 / 0.5459 / 0.7885 |
+| 16384 | 128 | 3.0414 / 5.4059 / 8.4276 | 0.3523 / 3.6740 / 4.0244 | 0.3532 / 0.7035 / 1.0517 |
+| 32768 | 16 | 11.6250 / 20.9799 / 32.5877 | 0.5458 / 7.0402 / 7.5709 | 0.5457 / 1.0496 / 1.5953 |
+| 32768 | 32 | 11.6242 / 20.9616 / 32.5623 | 0.6380 / 8.3353 / 8.9530 | 0.6379 / 1.0675 / 1.7111 |
+| 32768 | 64 | 11.6347 / 20.9820 / 32.6043 | 0.6952 / 10.4602 / 11.1472 | 0.6932 / 1.4511 / 2.1617 |
+| 32768 | 128 | 11.7069 / 21.0209 / 32.7108 | 1.0107 / 14.5049 / 15.5373 | 1.0076 / 2.3618 / 3.3629 |
+| 65536 | 16 | 46.1149 / 83.6179 / 129.7470 | 1.6917 / 28.2595 / 29.9470 | 1.6946 / 3.0474 / 4.7324 |
+| 65536 | 32 | 46.1117 / 83.5627 / 129.6405 | 1.9160 / 33.5915 / 35.5116 | 1.9159 / 3.2052 / 5.1251 |
+| 65536 | 64 | 45.9675 / 83.5074 / 129.4604 | 2.0567 / 42.2421 / 44.3025 | 2.0543 / 4.6930 / 6.7481 |
+| 65536 | 128 | 46.4754 / 83.9355 / 130.3572 | 3.2293 / 59.0726 / 62.2753 | 3.2307 / 8.5647 / 11.7923 |
+
+### FP32
+
+| Sequence length | Head dimension | Dense PyTorch | Compiled backward | Triton backward |
+|---:|---:|---:|---:|---:|
+| 128 | 16 | 0.1282 / 0.3492 / 0.6500 | 0.0212 / 0.2142 / 0.3645 | 0.0199 / 0.1081 / 0.1716 |
+| 128 | 32 | 0.1332 / 0.3626 / 0.6564 | 0.0183 / 0.2194 / 0.3631 | 0.0191 / 0.1133 / 0.1759 |
+| 128 | 64 | 0.1333 / 0.3728 / 0.7041 | 0.0204 / 0.2274 / 0.3715 | 0.0195 / 0.1183 / 0.1736 |
+| 128 | 128 | 0.1391 / 0.3627 / 0.6816 | 0.0210 / 0.2165 / 0.3718 | 0.0200 / 0.1218 / 0.1889 |
+| 256 | 16 | 0.1417 / 0.3604 / 0.6755 | 0.0176 / 0.2218 / 0.3634 | 0.0193 / 0.1122 / 0.1762 |
+| 256 | 32 | 0.1392 / 0.3682 / 0.6705 | 0.0175 / 0.2308 / 0.3799 | 0.0185 / 0.1203 / 0.1796 |
+| 256 | 64 | 0.1387 / 0.3601 / 0.6675 | 0.0204 / 0.2283 / 0.3689 | 0.0204 / 0.1167 / 0.1753 |
+| 256 | 128 | 0.1479 / 0.3830 / 0.6887 | 0.0258 / 0.2333 / 0.3806 | 0.0259 / 0.1270 / 0.1895 |
+| 512 | 16 | 0.1593 / 0.4153 / 0.7412 | 0.0195 / 0.2451 / 0.4179 | 0.0206 / 0.1205 / 0.1912 |
+| 512 | 32 | 0.1551 / 0.4069 / 0.7403 | 0.0239 / 0.2513 / 0.3973 | 0.0239 / 0.1260 / 0.1824 |
+| 512 | 64 | 0.1460 / 0.3958 / 0.7211 | 0.0318 / 0.2523 / 0.4082 | 0.0328 / 0.1271 / 0.1955 |
+| 512 | 128 | 0.1463 / 0.3772 / 0.6868 | 0.0441 / 0.2327 / 0.3798 | 0.0441 / 0.2223 / 0.2600 |
+| 1024 | 16 | 0.1484 / 0.3889 / 0.7180 | 0.0297 / 0.2389 / 0.4057 | 0.0297 / 0.1219 / 0.1864 |
+| 1024 | 32 | 0.1421 / 0.4241 / 0.7134 | 0.0420 / 0.2424 / 0.4020 | 0.0420 / 0.1464 / 0.1905 |
+| 1024 | 64 | 0.1393 / 0.3758 / 0.7662 | 0.0563 / 0.2525 / 0.4011 | 0.0563 / 0.1669 / 0.2068 |
+| 1024 | 128 | 0.1444 / 0.3851 / 0.6860 | 0.0828 / 0.2532 / 0.4009 | 0.0828 / 0.4311 / 0.4987 |
+| 2048 | 16 | 0.1516 / 0.3888 / 0.7141 | 0.0522 / 0.2391 / 0.4111 | 0.0522 / 0.1935 / 0.2213 |
+| 2048 | 32 | 0.1475 / 0.3836 / 0.7063 | 0.0768 / 0.2448 / 0.3860 | 0.0768 / 0.2795 / 0.3258 |
+| 2048 | 64 | 0.1463 / 0.3827 / 0.7061 | 0.1055 / 0.2448 / 0.3797 | 0.1055 / 0.3226 / 0.3974 |
+| 2048 | 128 | 0.1597 / 0.3779 / 0.7041 | 0.1547 / 0.2315 / 0.3968 | 0.1548 / 0.8479 / 0.9770 |
+| 4096 | 16 | 0.3697 / 0.7413 / 1.1049 | 0.0953 / 0.3420 / 0.4362 | 0.0953 / 0.3779 / 0.4321 |
+| 4096 | 32 | 0.3820 / 0.7159 / 1.0926 | 0.1463 / 0.3767 / 0.5182 | 0.1464 / 0.5478 / 0.6431 |
+| 4096 | 64 | 0.4025 / 0.7731 / 1.1674 | 0.2058 / 0.4259 / 0.6287 | 0.2058 / 0.6379 / 0.7844 |
+| 4096 | 128 | 0.4454 / 0.9001 / 1.3302 | 0.3061 / 0.5733 / 0.8774 | 0.3061 / 1.6876 / 1.9468 |
+| 8192 | 16 | 1.2545 / 2.4444 / 3.6935 | 0.2508 / 0.9120 / 1.1582 | 0.2508 / 0.7976 / 1.0342 |
+| 8192 | 32 | 1.3058 / 2.4321 / 3.7313 | 0.3891 / 1.0229 / 1.4075 | 0.3882 / 1.2316 / 1.6150 |
+| 8192 | 64 | 1.4081 / 2.6593 / 4.0531 | 0.4741 / 1.3230 / 1.7952 | 0.4741 / 1.4198 / 1.8892 |
+| 8192 | 128 | 1.6437 / 3.1324 / 4.7703 | 0.7209 / 1.9005 / 2.6205 | 0.7208 / 3.7764 / 4.4913 |
+| 16384 | 16 | 4.3827 / 8.7061 / 13.0709 | 0.7915 / 2.8974 / 3.6830 | 0.7915 / 2.2241 / 3.0116 |
+| 16384 | 32 | 4.6387 / 8.8146 / 13.4416 | 1.0721 / 3.3967 / 4.4606 | 1.0711 / 3.2625 / 4.3265 |
+| 16384 | 64 | 5.0587 / 9.6358 / 14.6894 | 1.2421 / 4.4759 / 5.7070 | 1.2411 / 3.5446 / 4.7535 |
+| 16384 | 128 | 6.1420 / 11.7797 / 17.9090 | 2.0848 / 7.1346 / 9.2159 | 2.0839 / 8.8433 / 10.9179 |
+| 32768 | 16 | 17.4818 / 34.5682 / 52.0387 | 2.2555 / 12.0643 / 14.3075 | 2.2536 / 6.6857 / 8.9335 |
+| 32768 | 32 | 18.1156 / 34.7209 / 52.8313 | 3.5507 / 13.3289 / 16.8776 | 3.5492 / 11.3357 / 14.8700 |
+| 32768 | 64 | 19.7543 / 37.8431 / 57.5847 | 4.0088 / 17.5084 / 21.5060 | 4.0121 / 12.9009 / 16.8675 |
+| 32768 | 128 | 24.0447 / 46.4159 / 70.4371 | 6.9514 / 28.1344 / 35.0669 | 6.9530 / 32.2345 / 39.1690 |
+| 65536 | 16 | 67.9425 / 132.3532 / 200.2975 | 8.2207 / 44.4242 / 52.6306 | 8.2207 / 24.1766 / 32.3901 |
+| 65536 | 32 | 70.6603 / 135.0269 / 205.6982 | 12.9792 / 49.8995 / 62.7794 | 12.9782 / 42.7684 / 55.7415 |
+| 65536 | 64 | 78.1260 / 149.6322 / 227.7531 | 14.2470 / 68.6828 / 82.9246 | 14.2479 / 49.1430 / 63.3652 |
+| 65536 | 128 | 94.1399 / 186.3793 / 280.4635 | 25.1330 / 113.7418 / 138.8954 | 25.1310 / 122.2123 / 147.3294 |
+
+### Observations
+
+- All 80 batch-size-1 configurations completed for all three implementations. FlashAttention with compiled backward reduced end-to-end time in every configuration compared with dense PyTorch.
+- The optional Triton kernel reduced standalone backward time relative to compiled backward in all 40 BF16 cases and 26 of 40 FP32 cases. At 65,536 tokens and head dimension 128 in BF16, end-to-end time fell from 130.36 ms with dense PyTorch to 62.28 ms with compiled backward and 11.79 ms with Triton backward. At the same shape in FP32, compiled backward was faster end to end (138.90 ms versus 147.33 ms with Triton backward).
